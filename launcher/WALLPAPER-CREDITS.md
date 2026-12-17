@@ -16,3 +16,12 @@ Photos from Wikimedia Commons Featured Pictures, used under their free licences.
 - `12.jpg` Breathtaking beauty of Dzukou Valley in Manipur-Nagaland border (edit): Original:  Samudra Bikash Hazarika
 
 Deri, CC BY-SA 4.0. https://commons.wikimedia.org/wiki/File%3ABreathtaking_beauty_of_Dzukou_Valley_in_Manipur-Nagaland_border_%28edit%29.jpg
+
+## Online collections
+
+- Bing Highlights uses Bing homepage images marked as available for wallpaper. The launcher shows the current photo credit in Wallpaper settings. [Bing Wallpaper](https://bingapps.microsoft.com/apps/wallpaper)
+- Windows Spotlight uses landscape photos from Microsoft's desktop feed and shows each available photo credit in Wallpaper settings. [Microsoft Spotlight](https://support.microsoft.com/en-au/windows/experience/personalization/change-the-desktop-background-in-windows) · [Spotlight Downloader feed documentation](https://github.com/ORelio/Spotlight-Downloader/blob/master/SpotlightAPI.md)
+- Google TV screensaver photos uses three published Ambient Mode examples by Jessica Spano, Connor Quagliana, and Teresa Qin. [Google TV Ambient Mode photography](https://blog.google/products-and-platforms/platforms/google-tv/google-devices-screensavers-photography/)
+- NASA Earth Observatory uses six selected astronaut and satellite images, with individual image credits in Wallpaper settings. [NASA Earth Observatory](https://science.nasa.gov/earth/earth-observatory/image-of-the-day/)
+- Wikimedia Commons rotates recent landscape photos from Picture of the Day. Each photo displays the creator and license, with a link to its file page in Wallpaper settings. [Wikimedia Commons Picture of the Day](https://commons.wikimedia.org/wiki/Commons:Picture_of_the_day)
+- Hubble uses six wallpapers published by ESA/Hubble, with the full photo credit and a link to each image page in Wallpaper settings. [ESA/Hubble image gallery](https://esahubble.org/images/) · [ESA/Hubble image license](https://esahubble.org/copyright/)

@@ -1,6 +1,7 @@
 package com.mihir.tvhome;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.Context;
@@ -13,19 +14,14 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
-import android.graphics.ColorFilter;
-import android.graphics.LinearGradient;
-import android.graphics.Paint;
-import android.graphics.Path;
-import android.graphics.PixelFormat;
-import android.graphics.RectF;
-import android.graphics.Shader;
 import android.graphics.Outline;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.net.ConnectivityManager;
 import android.net.NetworkInfo;
+import android.net.Uri;
 import android.net.wifi.WifiManager;
 import android.os.Bundle;
 import android.os.Handler;
@@ -34,22 +30,28 @@ import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.ViewConfiguration;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewOutlineProvider;
 import android.view.animation.DecelerateInterpolator;
+import android.view.animation.PathInterpolator;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.PopupWindow;
 import android.widget.Toast;
 
+import com.mihir.tvhome.WallpaperSources.Source;
+
 import org.json.JSONArray;
 import org.json.JSONException;
 import android.widget.TextView;
 
+import java.io.IOException;
+import java.io.InputStream;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -61,11 +63,14 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 /**
  * Apple TV style home screen: clock top-left, Control Center top-right, the focused dock app's name over an
  * a clean wallpaper, a dock of favorites, and every other app in a grid that scrolls up on Down.
- * Plain framework views only (no AndroidX), no network, no background work.
+ * Plain framework views only (no AndroidX).
  */
 public class MainActivity extends Activity {
 
@@ -82,6 +87,10 @@ public class MainActivity extends Activity {
     private static final int DOCK_COLUMNS = 5;
     private static final int APP_GAP_DP = 16;
     private static final float APP_CORNER_DP = 14f;
+    private static final int HEADER_TOP_DP = 36;
+    private static final int HEADER_SIDE_DP = 48;
+    private static final int CONTROL_BUTTON_HEIGHT_DP = 36;
+    private static final long GRID_BACKDROP_DURATION_MS = 280;
     private final Set<String> hidden = new HashSet<>();
     private int cols;
 
@@ -97,9 +106,14 @@ public class MainActivity extends Activity {
     private final List<View> dockCards = new ArrayList<>();
     private final List<View> gridCards = new ArrayList<>();
     private FrameLayout rootFrame, controlOverlay;
-    private LinearLayout controlButton;
+    private LinearLayout controlButton, controlPanel;
+    private View controlDim;
+    private boolean controlClosing;
+    private static final long SURFACE_ENTER_MS = 240;
+    private static final long SURFACE_EXIT_MS = 170;
+    private static final PathInterpolator SURFACE_ENTER = new PathInterpolator(0.16f, 1f, 0.3f, 1f);
+    private static final PathInterpolator SURFACE_EXIT = new PathInterpolator(0.4f, 0f, 0.8f, 0.5f);
     private TextView wifiStatus;
-    private TextView panelClock;
     private View appearanceControl;
     private boolean lightMode;
     private int panelReturnFocusId = View.NO_ID;
@@ -109,17 +123,26 @@ public class MainActivity extends Activity {
     private LinearLayout content, dockRow;
     private FrameLayout hero;
     private LinearLayout grid;
-    private ImageView wallBack, wallFront;
-    private View gridShade, wallpaperScrim;
-    private Bitmap frostedWallpaper, controlBackdrop;
-    private Bitmap controlRefraction;
-    private int[] controlRefractionPixels;
+    private WallpaperLayers sharpWallpaper, softWallpaper, gridWallpaper;
+    private View gridShade;
+    private boolean browsingGrid;
     private String[] wallpapers = new String[0];
     private int wallIndex = -1;
+    private int onlineWallIndex = -1;
+    private int wallpaperRequest;
+    private Source wallpaperSource = Source.BUILT_IN;
+    private String wallpaperCredit;
+    private String wallpaperCreditLink;
+    private TextView wallpaperAttribution;
+    private AlertDialog wallpaperSettings;
+    private final WallpaperSources wallpaperSources = new WallpaperSources();
+    private final ExecutorService wallpaperWorker = Executors.newSingleThreadExecutor();
+    private Future<?> wallpaperTask;
     private long wallChangedAt;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable rotateWallpaper = this::nextWallpaper;
-    static final long WALLPAPER_INTERVAL_MS = 10 * 60 * 1000;
+    private static final long WALLPAPER_INTERVAL_MS = 10 * 60 * 1000L;
+    private static final long RANDOM_WALLPAPER_INTERVAL_MS = 30 * 60 * 1000L;
     private TextView greeting, clock, ampm, date, title, appsLabel;
     private int lastFocusedId = View.NO_ID;
     private boolean firstShow = true;
@@ -145,6 +168,10 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle b) {
         super.onCreate(b);
         lightMode = getPreferences(MODE_PRIVATE).getBoolean("light_mode", false);
+        wallIndex = getPreferences(MODE_PRIVATE).getInt("wallpaper", -1);
+        try {
+            wallpaperSource = Source.valueOf(getPreferences(MODE_PRIVATE).getString("wallpaper_source", Source.BUILT_IN.name()));
+        } catch (IllegalArgumentException ignored) { }
         dockApps = getResources().getStringArray(R.array.dock_apps);
         hidden.addAll(Arrays.asList(getResources().getStringArray(R.array.hidden_apps)));
         hidden.add(getPackageName());
@@ -181,8 +208,9 @@ public class MainActivity extends Activity {
         if (getPackageManager().getChangedPackages(packageSeq) != null) buildApps();
         if (firstShow) { firstShow = false; playEntrance(); }
         // New photo on return if the current one has been up for the full interval.
-        if (wallIndex < 0 || SystemClock.elapsedRealtime() - wallChangedAt >= WALLPAPER_INTERVAL_MS) nextWallpaper();
-        else scheduleWallpaper(WALLPAPER_INTERVAL_MS - (SystemClock.elapsedRealtime() - wallChangedAt));
+        long remaining = wallpaperInterval() - (SystemClock.elapsedRealtime() - wallChangedAt);
+        if (wallChangedAt == 0 || remaining <= 0) nextWallpaper();
+        else scheduleWallpaper(remaining);
     }
 
     @Override
@@ -191,14 +219,16 @@ public class MainActivity extends Activity {
         handler.removeCallbacks(rotateWallpaper);
         cancelActivation();
         closeAppMenu();
+        closeWallpaperSettings();
         if (movingPackage != null) cancelMove();
         unregisterReceiver(tick);
-        closeControlCenter();
+        removeControlCenter();
     }
 
     @Override
     protected void onDestroy() {
         cancelActivation();
+        wallpaperWorker.shutdownNow();
         unregisterReceiver(packages);
         super.onDestroy();
     }
@@ -208,9 +238,10 @@ public class MainActivity extends Activity {
         super.onNewIntent(intent);
         cancelActivation();
         closeAppMenu();
+        closeWallpaperSettings();
         if (movingPackage != null) cancelMove();
         // Home pressed while already home: jump back to the first dock app.
-        closeControlCenter();
+        removeControlCenter();
         focusHome();
         scroll.smoothScrollTo(0, 0);
     }
@@ -230,15 +261,16 @@ public class MainActivity extends Activity {
         FrameLayout root = new FrameLayout(this);
         rootFrame = root;
         root.setBackgroundColor(Color.BLACK);
-
-        // Wallpaper: two stacked layers so a new photo can crossfade in over the old one.
-        wallBack = wallpaperLayer();
-        wallFront = wallpaperLayer();
-        root.addView(wallBack, new FrameLayout.LayoutParams(-1, -1));
-        root.addView(wallFront, new FrameLayout.LayoutParams(-1, -1));
+        sharpWallpaper = new WallpaperLayers();
+        softWallpaper = new WallpaperLayers();
+        gridWallpaper = new WallpaperLayers();
+        softWallpaper.setAlpha(0f);
+        gridWallpaper.setAlpha(0f);
+        root.addView(sharpWallpaper, new FrameLayout.LayoutParams(-1, -1));
+        root.addView(softWallpaper, new FrameLayout.LayoutParams(-1, -1));
+        root.addView(gridWallpaper, new FrameLayout.LayoutParams(-1, -1));
         // Scrim: darker at the top (clock, Control Center) and bottom (dock) so text stays readable.
         View scrim = new View(this);
-        wallpaperScrim = scrim;
         scrim.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
                 new int[]{0xB3000000, 0x40000000, 0x26000000, 0x8C000000, 0xE6000000}));
         root.addView(scrim, new FrameLayout.LayoutParams(-1, -1));
@@ -268,7 +300,8 @@ public class MainActivity extends Activity {
         int screenH = getResources().getDisplayMetrics().heightPixels;
         content.addView(hero, new LinearLayout.LayoutParams(-1, screenH));
 
-        hero.addView(buildHeader(), lp(-1, -2, Gravity.TOP, dp(48), dp(36), dp(48), 0));
+        hero.addView(buildHeader(), lp(-1, -2, Gravity.TOP,
+                dp(HEADER_SIDE_DP), dp(HEADER_TOP_DP), dp(HEADER_SIDE_DP), 0));
 
         LinearLayout bottom = new LinearLayout(this);
         bottom.setOrientation(LinearLayout.VERTICAL);
@@ -288,7 +321,7 @@ public class MainActivity extends Activity {
         dockRow.setClipChildren(false);
         dockRow.setClipToPadding(false);
         dockRow.setPadding(dp(15), dp(16), dp(15), dp(16));
-        dockRow.setBackground(new FrostedGlass(dockRow, 20, false));
+        dockRow.setBackground(frostedSurface(20));
         bottom.addView(dockRow, new LinearLayout.LayoutParams(-1, -2));
 
         appsLabel = text(11, "sans-serif-medium", 0x99FFFFFF);
@@ -301,6 +334,14 @@ public class MainActivity extends Activity {
         grid.setClipChildren(false);
         grid.setClipToPadding(false);
         content.addView(grid, llp(-1, -2, dp(68), 0, dp(68), dp(160)));
+
+        wallpaperAttribution = text(9, "sans-serif", Color.WHITE);
+        wallpaperAttribution.setGravity(Gravity.END);
+        wallpaperAttribution.setMaxWidth(dp(500));
+        wallpaperAttribution.setShadowLayer(dp(2), 0, dp(1), Color.BLACK);
+        wallpaperAttribution.setVisibility(View.GONE);
+        root.addView(wallpaperAttribution, lp(-2, -2, Gravity.BOTTOM | Gravity.END,
+                dp(48), 0, dp(48), dp(6)));
         return root;
     }
 
@@ -333,30 +374,45 @@ public class MainActivity extends Activity {
         for (TextView t : new TextView[]{greeting, clock, ampm, date}) t.setShadowLayer(dp(10), 0, dp(1), 0xB3000000);
         header.addView(left, new FrameLayout.LayoutParams(dp(420), -2, Gravity.START | Gravity.TOP));
 
-        controlButton = new LinearLayout(this);
-        controlButton.setGravity(Gravity.CENTER_VERTICAL);
-        controlButton.setPadding(dp(14), 0, dp(14), 0);
-        controlButton.setId(View.generateViewId());
-        controlButton.setFocusable(true);
-        controlButton.setClickable(true);
-        controlButton.setContentDescription("Control Center");
-        GradientDrawable capsule = roundedBackground(surfaceColor(), 18, surfaceBorder());
-        controlButton.setBackground(capsule); // same translucency as the dock
-        ImageView controlIcon = vectorIcon(R.drawable.ic_control_center, 22);
-        controlIcon.setColorFilter(controlTextColor());
-        controlButton.addView(controlIcon);
-        controlButton.setOnClickListener(v -> showControlCenter());
+        controlButton = createControlButton("Control Center", () -> showControlCenter(true));
         controlButton.setOnFocusChangeListener((v, has) -> {
-            capsule.setColor(has ? 0x55FFFFFF : surfaceColor());
-            capsule.setStroke(dp(1), has ? 0x99FFFFFF : surfaceBorder());
             if (has) {
                 lastFocusedId = v.getId();
                 scroll.smoothScrollTo(0, 0);
                 updateGridShade(false);
             }
         });
-        header.addView(controlButton, new FrameLayout.LayoutParams(-2, dp(36), Gravity.END | Gravity.TOP));
+        header.addView(controlButton, controlButtonPosition());
         return header;
+    }
+
+    private FrameLayout.LayoutParams controlButtonPosition() {
+        return new FrameLayout.LayoutParams(-2, dp(CONTROL_BUTTON_HEIGHT_DP), Gravity.END | Gravity.TOP);
+    }
+
+    private LinearLayout createControlButton(String description, Runnable action) {
+        LinearLayout button = new LinearLayout(this);
+        button.setGravity(Gravity.CENTER_VERTICAL);
+        button.setPadding(dp(14), 0, dp(14), 0);
+        button.setId(View.generateViewId());
+        button.setFocusable(true);
+        button.setContentDescription(description);
+        button.addView(vectorIcon(R.drawable.ic_control_center, 22));
+        button.setOnClickListener(v -> action.run());
+        updateControlButtonAppearance(button);
+        return button;
+    }
+
+    private void updateControlButtonAppearance(LinearLayout button) {
+        int fill = lightMode ? 0x4DFFFFFF : 0x18FFFFFF;
+        float radius = CONTROL_BUTTON_HEIGHT_DP / 2f;
+        StateListDrawable background = new StateListDrawable();
+        GradientDrawable focused = roundedBackground(fill, radius, 0xCCFFFFFF);
+        focused.setStroke(dp(2), 0xCCFFFFFF);
+        background.addState(new int[]{android.R.attr.state_focused}, focused);
+        background.addState(new int[0], roundedBackground(fill, radius, lightMode ? 0x59FFFFFF : 0x29FFFFFF));
+        button.setBackground(background);
+        ((ImageView) button.getChildAt(0)).setColorFilter(Color.WHITE);
     }
 
     private GradientDrawable roundedBackground(int color, float radius, int stroke) {
@@ -730,6 +786,13 @@ public class MainActivity extends Activity {
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
         int key = event.getKeyCode();
+        if (isTclSettingsButton(event)) {
+            if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
+                removeControlCenter();
+                openControlSettings(Settings.ACTION_SETTINGS);
+            }
+            return true;
+        }
         if (movingPackage != null) {
             if (key == KeyEvent.KEYCODE_DPAD_LEFT || key == KeyEvent.KEYCODE_DPAD_RIGHT) {
                 if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
@@ -786,6 +849,13 @@ public class MainActivity extends Activity {
         return super.dispatchKeyEvent(event);
     }
 
+    private boolean isTclSettingsButton(KeyEvent event) {
+        // The RC813A gear button arrives as NOTIFICATION with scan code 240.
+        if (event.getKeyCode() != KeyEvent.KEYCODE_NOTIFICATION || event.getScanCode() != 240) return false;
+        InputDevice device = event.getDevice();
+        return device != null && device.getVendorId() == 0x0417 && device.getProductId() == 0x0304;
+    }
+
     /** Explicit D-pad targets: one row per press, ends of rows and of the top bar don't wrap. */
     private void wireFocus() {
         int d = dockCards.size(), g = gridCards.size();
@@ -840,239 +910,36 @@ public class MainActivity extends Activity {
 
     // ---------------------------------------------------------------- Control Center
 
-    /** Blur small snapshots rather than continuously filtering the full TV framebuffer. */
-    private Bitmap blurredSnapshot(boolean wallpaperOnly) {
-        Bitmap bitmap = captureBackdrop(wallpaperOnly, 4);
-        if (bitmap == null) return null;
-        int w = bitmap.getWidth(), h = bitmap.getHeight();
-        int[] pixels = new int[w * h], temp = new int[w * h];
-        bitmap.getPixels(pixels, 0, w, 0, 0, w, h);
-        // One gentle pass softens detail without obscuring the wallpaper.
-        blurAxis(pixels, temp, w, h, true);
-        blurAxis(temp, pixels, w, h, false);
-        bitmap.setPixels(pixels, 0, w, 0, 0, w, h);
-        return bitmap;
-    }
-
-    private Bitmap captureBackdrop(boolean wallpaperOnly, int divisor) {
-        int width = rootFrame.getWidth(), height = rootFrame.getHeight();
-        if (width == 0 || height == 0) return null;
-        Bitmap bitmap = Bitmap.createBitmap(Math.max(1, width / divisor), Math.max(1, height / divisor), Bitmap.Config.ARGB_8888);
-        Canvas canvas = new Canvas(bitmap);
-        canvas.scale(bitmap.getWidth() / (float) width, bitmap.getHeight() / (float) height);
-        if (wallpaperOnly) {
-            canvas.drawColor(Color.BLACK);
-            wallBack.draw(canvas);
-            wallFront.draw(canvas);
-            // Glass samples the photo itself, not the dark readability scrim.
-        } else rootFrame.draw(canvas);
-        return bitmap;
-    }
-
-    private static void blurAxis(int[] source, int[] target, int w, int h, boolean horizontal) {
-        int radius = 2, diameter = radius * 2 + 1;
-        int length = horizontal ? w : h, lines = horizontal ? h : w;
-        for (int line = 0; line < lines; line++) {
-            int r = 0, g = 0, b = 0;
-            for (int k = -radius; k <= radius; k++) {
-                int position = Math.max(0, Math.min(length - 1, k));
-                int color = source[horizontal ? line * w + position : position * w + line];
-                r += Color.red(color); g += Color.green(color); b += Color.blue(color);
-            }
-            for (int i = 0; i < length; i++) {
-                target[horizontal ? line * w + i : i * w + line] = Color.rgb(r / diameter, g / diameter, b / diameter);
-                int remove = Math.max(0, i - radius), add = Math.min(length - 1, i + radius + 1);
-                int old = source[horizontal ? line * w + remove : remove * w + line];
-                int next = source[horizontal ? line * w + add : add * w + line];
-                r += Color.red(next) - Color.red(old);
-                g += Color.green(next) - Color.green(old);
-                b += Color.blue(next) - Color.blue(old);
-            }
-        }
-    }
-
-    private void refreshFrostedWallpaper() {
-        frostedWallpaper = blurredSnapshot(true);
-        if (dockRow != null) dockRow.invalidate();
-    }
-
-    /** Transparent glass with a cached background lens and a directional specular rim. */
-    private final class FrostedGlass extends Drawable {
-        private final View owner;
-        private final float radius;
-        private final boolean panel;
-        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
-        private final Path clip = new Path();
-        private final int[] location = new int[2], rootLocation = new int[2];
-        private Bitmap lens, lensSource;
-        private int lensX, lensY, lensWidth, lensHeight;
-        private boolean focused;
-
-        FrostedGlass(View owner, float radius, boolean panel) {
-            this.owner = owner; this.radius = dp(radius); this.panel = panel;
-        }
-
-        void setFocused(boolean value) { focused = value; invalidateSelf(); }
-
-        @Override public void draw(Canvas canvas) {
-            // Control Center's lens patch carries its own clear-center/strong-edge alpha.
-            paint.setAlpha(panel ? 255 : 110);
-            RectF area = new RectF(getBounds());
-            clip.reset(); clip.addRoundRect(area, radius, radius, Path.Direction.CW);
-            int save = canvas.save(); canvas.clipPath(clip);
-            Bitmap source = panel ? controlBackdrop : frostedWallpaper;
-            if (source != null) {
-                owner.getLocationInWindow(location); rootFrame.getLocationInWindow(rootLocation);
-                float x = location[0] - rootLocation[0], y = location[1] - rootLocation[1];
-                updateLens(source, Math.round(x), Math.round(y), getBounds().width(), getBounds().height());
-                canvas.drawBitmap(lens, null, area, paint);
-            }
-            int[] colors = focused ? new int[]{0xFFF6FCFF, 0xEEF1FAFF}
-                    : lightMode ? new int[]{0x80FFFFFF, 0x50E9F0F8, 0x66DDE7F1}
-                    : new int[]{0x26435369, 0x18212B3B, 0x30101925};
-            GradientDrawable tint = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, colors);
-            tint.setBounds(getBounds()); tint.draw(canvas);
-            // A low-opacity inner reflection keeps the center clear.
-            if (!focused) {
-                paint.setAlpha(255);
-                paint.setShader(new LinearGradient(0, area.top, 0,
-                        area.top + Math.min(dp(24), area.height() * 0.45f),
-                        new int[]{0x18FFFFFF, 0x00FFFFFF}, null, Shader.TileMode.CLAMP));
-                canvas.drawRect(area, paint);
-                paint.setShader(null);
-            }
-            canvas.restoreToCount(save);
-            paint.setStyle(Paint.Style.STROKE);
-            paint.setStrokeWidth(dp(1));
-            paint.setColor(Color.WHITE);
-            paint.setShader(new LinearGradient(area.left, area.top, area.right, area.bottom,
-                    focused ? new int[]{0xEEFFFFFF, 0xAAFFFFFF}
-                            : !panel ? (lightMode
-                                    ? new int[]{0x60FFFFFF, 0x20FFFFFF, 0x38D6EBFF, 0x50FFFFFF}
-                                    : new int[]{0x50EFFFFF, 0x10DAEBFF, 0x2889B6D7, 0x40E8F7FF})
-                            : lightMode ? new int[]{0xDDFFFFFF, 0x50FFFFFF, 0x99D6EBFF, 0xCCFFFFFF}
-                            : new int[]{0xBBEFFFFF, 0x28DAEBFF, 0x6589B6D7, 0xAAE8F7FF},
-                    null, Shader.TileMode.CLAMP));
-            area.inset(dp(0.5f), dp(0.5f));
-            canvas.drawRoundRect(area, radius, radius, paint);
-            paint.setShader(null);
-            paint.setStyle(Paint.Style.FILL);
-        }
-
-        /** Sample the actual local backdrop with a curved displacement near the glass edge. */
-        private void updateLens(Bitmap source, int x, int y, int width, int height) {
-            if (source == lensSource && x == lensX && y == lensY
-                    && width == lensWidth && height == lensHeight) return;
-            int sw = source.getWidth(), sh = source.getHeight();
-            int divisor = panel ? 2 : 3;
-            int w = Math.max(1, width / divisor), h = Math.max(1, height / divisor);
-            int[] input = new int[sw * sh], output = new int[w * h];
-            source.getPixels(input, 0, sw, 0, 0, sw, sh);
-            float halfW = width / 2f, halfH = height / 2f;
-            float corner = Math.min(radius, Math.min(halfW, halfH));
-            float edgeWidth = Math.min(dp(panel ? 16 : 12), Math.min(halfW, halfH));
-            float scaleX = sw / (float) rootFrame.getWidth(), scaleY = sh / (float) rootFrame.getHeight();
-            for (int py = 0; py < h; py++) for (int px = 0; px < w; px++) {
-                float localX = (px + 0.5f) * width / w, localY = (py + 0.5f) * height / h;
-                float dx = localX - halfW, dy = localY - halfH;
-                float qx = Math.abs(dx) - (halfW - corner), qy = Math.abs(dy) - (halfH - corner);
-                float cx = Math.max(qx, 0), cy = Math.max(qy, 0);
-                float length = (float) Math.sqrt(cx * cx + cy * cy);
-                float depth = corner - length - Math.min(Math.max(qx, qy), 0);
-                float nx, ny;
-                if (length > 0.001f) {
-                    nx = Math.copySign(cx / length, dx); ny = Math.copySign(cy / length, dy);
-                } else if (halfW - Math.abs(dx) < halfH - Math.abs(dy)) {
-                    nx = Math.signum(dx); ny = 0;
-                } else { nx = 0; ny = Math.signum(dy); }
-                float edge = Math.max(0, 1 - Math.max(0, depth) / edgeWidth);
-                float bend = dp(panel ? 13 : 7) * edge * edge;
-                // Mild central magnification flows into a stronger curved perimeter lens.
-                float sampleX = (x + localX - dx * 0.015f + nx * bend) * scaleX - 0.5f;
-                float sampleY = (y + localY - dy * 0.015f + ny * bend) * scaleY - 0.5f;
-                int color = sampleBackdrop(input, sw, sh, sampleX, sampleY);
-                if (panel && controlRefraction != null && controlRefractionPixels != null) {
-                    int sharpW = controlRefraction.getWidth(), sharpH = controlRefraction.getHeight();
-                    float sharpX = (x + localX - dx * 0.015f + nx * bend) * sharpW / rootFrame.getWidth() - 0.5f;
-                    float sharpY = (y + localY - dy * 0.015f + ny * bend) * sharpH / rootFrame.getHeight() - 0.5f;
-                    int refracted = sampleBackdrop(controlRefractionPixels, sharpW, sharpH, sharpX, sharpY);
-                    float mix = edge * 0.9f;
-                    color = Color.argb(Math.round(110 + edge * 85),
-                            Math.round(Color.red(color) * (1 - mix) + Color.red(refracted) * mix),
-                            Math.round(Color.green(color) * (1 - mix) + Color.green(refracted) * mix),
-                            Math.round(Color.blue(color) * (1 - mix) + Color.blue(refracted) * mix));
-                }
-                output[py * w + px] = color;
-            }
-            lens = Bitmap.createBitmap(output, w, h, Bitmap.Config.ARGB_8888);
-            lensSource = source; lensX = x; lensY = y; lensWidth = width; lensHeight = height;
-        }
-
-        private int sampleBackdrop(int[] pixels, int width, int height, float x, float y) {
-            x = Math.max(0, Math.min(width - 1, x)); y = Math.max(0, Math.min(height - 1, y));
-            int x0 = (int) x, y0 = (int) y;
-            int x1 = Math.min(width - 1, x0 + 1), y1 = Math.min(height - 1, y0 + 1);
-            float fx = x - x0, fy = y - y0;
-            int a = pixels[y0 * width + x0], b = pixels[y0 * width + x1];
-            int c = pixels[y1 * width + x0], d = pixels[y1 * width + x1];
-            float wa = (1 - fx) * (1 - fy), wb = fx * (1 - fy), wc = (1 - fx) * fy, wd = fx * fy;
-            return Color.rgb(Math.round(Color.red(a) * wa + Color.red(b) * wb + Color.red(c) * wc + Color.red(d) * wd),
-                    Math.round(Color.green(a) * wa + Color.green(b) * wb + Color.green(c) * wc + Color.green(d) * wd),
-                    Math.round(Color.blue(a) * wa + Color.blue(b) * wb + Color.blue(c) * wc + Color.blue(d) * wd));
-        }
-
-        @Override public void setAlpha(int alpha) { }
-        @Override public void setColorFilter(ColorFilter filter) { }
-        @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
+    private GradientDrawable frostedSurface(float radius) {
+        int[] colors = lightMode ? new int[]{0x55F3F5F8, 0x43DFE5EB}
+                : new int[]{0x6032353C, 0x4824262C};
+        GradientDrawable surface = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, colors);
+        surface.setCornerRadius(dp(radius));
+        surface.setStroke(dp(1), lightMode ? 0x3AFFFFFF : 0x24FFFFFF);
+        return surface;
     }
 
     private int cc(float value) { return dp(value * 0.8f); }
 
-    private int surfaceColor() { return lightMode ? 0x99FFFFFF : 0x1FFFFFFF; }
-    private int surfaceBorder() { return lightMode ? 0xBBFFFFFF : 0x14FFFFFF; }
-    private int controlTextColor() { return lightMode ? 0xFF17191F : Color.WHITE; }
-
-    private void showControlCenter() {
+    private void showControlCenter(boolean animate) {
         if (controlOverlay != null) return;
         View previous = getCurrentFocus();
         panelReturnFocusId = previous == null ? controlButton.getId() : previous.getId();
         controlButton.setVisibility(View.INVISIBLE);
-        // Keep detail at the curved rim while the surrounding Home remains softly blurred.
-        controlRefraction = captureBackdrop(false, 2);
-        if (controlRefraction != null) {
-            int w = controlRefraction.getWidth(), h = controlRefraction.getHeight();
-            controlRefractionPixels = new int[w * h];
-            controlRefraction.getPixels(controlRefractionPixels, 0, w, 0, 0, w, h);
-        }
-        controlBackdrop = blurredSnapshot(false);
         controlOverlay = new FrameLayout(this);
-        if (controlBackdrop != null) {
-            ImageView backdrop = new ImageView(this);
-            backdrop.setImageBitmap(controlBackdrop);
-            backdrop.setScaleType(ImageView.ScaleType.FIT_XY);
-            backdrop.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-            controlOverlay.addView(backdrop, new FrameLayout.LayoutParams(-1, -1));
-        }
-        View dim = new View(this);
-        dim.setBackgroundColor(lightMode ? 0x18000000 : 0x30000000);
-        controlOverlay.addView(dim, new FrameLayout.LayoutParams(-1, -1));
-
         controlOverlay.setClickable(true);
         controlOverlay.setOnClickListener(v -> closeControlCenter());
         rootFrame.addView(controlOverlay, new FrameLayout.LayoutParams(-1, -1));
+        controlDim = new View(this);
+        controlDim.setBackgroundColor(0x80000000);
+        controlOverlay.addView(controlDim, new FrameLayout.LayoutParams(-1, -1));
 
         LinearLayout panel = new LinearLayout(this);
+        controlPanel = panel;
         panel.setOrientation(LinearLayout.VERTICAL);
         panel.setClickable(true);
         panel.setClipChildren(false);
-        LinearLayout header = new LinearLayout(this);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        panelClock = text(14, "sans-serif-medium", Color.WHITE);
-        header.addView(panelClock, new LinearLayout.LayoutParams(0, -2, 1));
-        View close = controlTile(R.drawable.ic_control_center, "Close Control Center", null, false,
-                this::closeControlCenter);
-        header.addView(close, new LinearLayout.LayoutParams(cc(36), cc(36)));
-        panel.addView(header, llp(-1, cc(36), cc(6), 0, 0, cc(16)));
+        View close = createControlButton("Close Control Center", this::closeControlCenter);
 
         FrameLayout tiles = new FrameLayout(this);
         View standby = controlTile(R.drawable.ic_standby, "Standby", null, true, this::standby);
@@ -1092,24 +959,24 @@ public class MainActivity extends Activity {
         panel.addView(tiles, new LinearLayout.LayoutParams(-1, cc(234)));
 
         LinearLayout shortcuts = new LinearLayout(this);
-        View mic = controlTile(R.drawable.ic_mic, "Assistant", null, false, this::openAssistant);
+        View wallpaper = controlTile(R.drawable.ic_wallpaper, "Wallpaper", null, false, this::showWallpaperSettings);
         View airplay = controlTile(R.drawable.ic_airplay, "AirPlay", null, false, this::openAirPlay);
         View appearance = controlTile(lightMode ? R.drawable.ic_moon : R.drawable.ic_sun,
-                lightMode ? "Switch to dark mode" : "Switch to light mode", null, false, () -> {
-                    lightMode = !lightMode;
-                    getPreferences(MODE_PRIVATE).edit().putBoolean("light_mode", lightMode).apply();
-                    dockRow.setBackground(new FrostedGlass(dockRow, 20, false));
-                    GradientDrawable capsule = (GradientDrawable) controlButton.getBackground();
-                    capsule.setColor(surfaceColor());
-                    capsule.setStroke(cc(1), surfaceBorder());
-                    ((ImageView) controlButton.getChildAt(0)).setColorFilter(controlTextColor());
-                    showControlCenter();
-                    appearanceControl.requestFocusFromTouch();
-                });
+                lightMode ? "Switch to dark mode" : "Switch to light mode", null, false, null);
+        appearance.setOnClickListener(v -> {
+            if (controlClosing) return;
+            lightMode = !lightMode;
+            getPreferences(MODE_PRIVATE).edit().putBoolean("light_mode", lightMode).apply();
+            dockRow.setBackground(frostedSurface(20));
+            updateControlButtonAppearance(controlButton);
+            removeControlCenter();
+            showControlCenter(false);
+            appearanceControl.requestFocusFromTouch();
+        });
         appearanceControl = appearance;
         View display = controlTile(R.drawable.ic_display, "Display settings", null, false,
                 () -> openControlSettings(Settings.ACTION_DISPLAY_SETTINGS));
-        View[] bottom = {mic, airplay, appearance, display};
+        View[] bottom = {wallpaper, airplay, appearance, display};
         for (int i = 0; i < bottom.length; i++)
             shortcuts.addView(bottom[i], llp(cc(64), cc(64), i == 0 ? 0 : cc(20), 0, 0, 0));
         panel.addView(shortcuts, llp(-1, cc(64), 0, cc(14), 0, 0));
@@ -1119,19 +986,33 @@ public class MainActivity extends Activity {
         route(standby, close, inputs, standby, wifi);
         route(wifi, close, bluetooth, standby, wifi);
         route(bluetooth, wifi, settings, standby, bluetooth);
-        route(inputs, standby, mic, inputs, settings);
+        route(inputs, standby, wallpaper, inputs, settings);
         route(settings, bluetooth, display, inputs, settings);
         for (int i = 0; i < bottom.length; i++)
             route(bottom[i], i < 2 ? inputs : settings, bottom[i],
                     bottom[Math.max(0, i - 1)], bottom[Math.min(3, i + 1)]);
-        FrameLayout.LayoutParams position = new FrameLayout.LayoutParams(cc(316), -2, Gravity.TOP | Gravity.END);
-        position.setMargins(dp(24), dp(36), dp(48), dp(24));
+        FrameLayout.LayoutParams position = new FrameLayout.LayoutParams(
+                cc(316), -2, Gravity.TOP | Gravity.END);
+        position.setMargins(dp(24), dp(HEADER_TOP_DP + CONTROL_BUTTON_HEIGHT_DP) + cc(12),
+                dp(HEADER_SIDE_DP), dp(24));
         controlOverlay.addView(panel, position);
-        panel.setAlpha(0f);
-        panel.setTranslationY(-cc(6));
-        panel.animate().alpha(1f).translationY(0).setDuration(140)
-                .setInterpolator(new DecelerateInterpolator()).start();
-        updateClock();
+        FrameLayout.LayoutParams closePosition = controlButtonPosition();
+        closePosition.topMargin = dp(HEADER_TOP_DP);
+        closePosition.setMarginEnd(dp(HEADER_SIDE_DP));
+        controlOverlay.addView(close, closePosition);
+        panel.setPivotX(position.width);
+        panel.setPivotY(0f);
+        if (animate) {
+            softWallpaper.animate().alpha(1f).setDuration(SURFACE_ENTER_MS).setInterpolator(SURFACE_ENTER).start();
+            controlDim.setAlpha(0f);
+            controlDim.animate().alpha(1f).setDuration(SURFACE_ENTER_MS).setInterpolator(SURFACE_ENTER).start();
+            panel.setAlpha(0f);
+            panel.setScaleX(0.96f);
+            panel.setScaleY(0.96f);
+            panel.setTranslationY(-cc(16));
+            panel.animate().alpha(1f).scaleX(1f).scaleY(1f).translationY(0f)
+                    .setDuration(SURFACE_ENTER_MS).setInterpolator(SURFACE_ENTER).withLayer().start();
+        } else softWallpaper.setAlpha(1f);
         updateWifi();
         standby.requestFocusFromTouch();
     }
@@ -1150,8 +1031,8 @@ public class MainActivity extends Activity {
     }
 
     private View controlTile(int icon, String label, String subtitle, boolean tall, Runnable action) {
-        boolean iconOnly = label.equals("Assistant") || label.equals("AirPlay")
-                || label.contains("mode") || label.equals("Display settings") || label.startsWith("Close");
+        boolean iconOnly = label.equals("Wallpaper") || label.equals("AirPlay")
+                || label.contains("mode") || label.equals("Display settings");
         LinearLayout tile = new LinearLayout(this);
         tile.setOrientation(tall ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
         tile.setGravity(Gravity.CENTER);
@@ -1159,22 +1040,27 @@ public class MainActivity extends Activity {
         tile.setId(View.generateViewId());
         tile.setFocusable(true); tile.setClickable(true);
         tile.setContentDescription(label + (subtitle == null ? "" : ", " + subtitle));
-        FrostedGlass bg = new FrostedGlass(tile, (tall ? 26 : 36) * 0.8f, true);
-        tile.setBackground(bg);
+        float radius = (tall || iconOnly ? 32 : 35) * 0.8f;
+        StateListDrawable background = new StateListDrawable();
+        GradientDrawable focusedSurface = roundedBackground(0xB8F1F3F6, radius, 0xE6FFFFFF);
+        focusedSurface.setStroke(dp(2), 0xE6FFFFFF);
+        background.addState(new int[]{android.R.attr.state_focused}, focusedSurface);
+        background.addState(new int[0], frostedSurface(radius));
+        tile.setBackground(background);
         ImageView image = vectorIcon(icon, tall ? 37 : iconOnly ? 20 : 19);
-        image.setColorFilter(controlTextColor());
+        image.setColorFilter(Color.WHITE);
         tile.addView(image);
         List<TextView> labels = new ArrayList<>();
         if (!iconOnly) {
             LinearLayout stack = new LinearLayout(this);
             stack.setOrientation(LinearLayout.VERTICAL);
             stack.setGravity(tall ? Gravity.CENTER : Gravity.START);
-            TextView name = text(11.5f, "sans-serif-medium", controlTextColor());
+            TextView name = text(11.5f, "sans-serif-medium", Color.WHITE);
             name.setText(label); name.setSingleLine(true);
             stack.addView(name); labels.add(name);
             if (subtitle != null) {
-                TextView status = text(9, "sans-serif", controlTextColor());
-                status.setAlpha(0.75f); status.setText(subtitle); status.setSingleLine(true);
+                TextView status = text(9, "sans-serif", Color.WHITE);
+                status.setAlpha(0.9f); status.setText(subtitle); status.setSingleLine(true);
                 status.setEllipsize(android.text.TextUtils.TruncateAt.END);
                 stack.addView(status, llp(-1, -2, 0, cc(4), 0, 0)); labels.add(status);
                 if (label.equals("Wi-Fi")) wifiStatus = status;
@@ -1182,13 +1068,16 @@ public class MainActivity extends Activity {
             tile.addView(stack, llp(tall ? -2 : 0, -2, tall ? 0 : cc(12), tall ? cc(18) : 0, 0, 0));
             if (!tall) ((LinearLayout.LayoutParams) stack.getLayoutParams()).weight = 1;
         }
+        for (TextView labelView : labels) labelView.setShadowLayer(dp(2), 0, dp(1), 0xC0000000);
         tile.setOnFocusChangeListener((v, focused) -> {
-            bg.setFocused(focused);
-            int tint = focused ? 0xFF17191F : controlTextColor();
+            int tint = focused ? 0xFF17191F : Color.WHITE;
             image.setColorFilter(tint);
-            for (TextView t : labels) t.setTextColor(tint);
+            for (TextView labelView : labels) {
+                labelView.setTextColor(tint);
+                labelView.setShadowLayer(dp(2), 0, dp(1), focused ? Color.TRANSPARENT : 0xC0000000);
+            }
         });
-        tile.setOnClickListener(v -> { closeControlCenter(); action.run(); });
+        tile.setOnClickListener(v -> closeControlCenter(action));
         return tile;
     }
 
@@ -1203,14 +1092,6 @@ public class MainActivity extends Activity {
             Toast.makeText(this, "Enable Home standby control in Accessibility to use Standby", Toast.LENGTH_LONG).show();
             openControlSettings(Settings.ACTION_ACCESSIBILITY_SETTINGS);
         }
-    }
-
-    private void openAssistant() {
-        for (String action : new String[]{"android.intent.action.VOICE_ASSIST", Intent.ACTION_ASSIST, Intent.ACTION_SEARCH_LONG_PRESS}) {
-            Intent intent = new Intent(action);
-            if (intent.resolveActivity(getPackageManager()) != null && launch(intent)) return;
-        }
-        Toast.makeText(this, "No assistant is available", Toast.LENGTH_SHORT).show();
     }
 
     private void openAirPlay() {
@@ -1274,15 +1155,36 @@ public class MainActivity extends Activity {
     }
 
     private void closeControlCenter() {
+        closeControlCenter(null);
+    }
+
+    private void closeControlCenter(Runnable action) {
+        if (controlPanel == null || controlClosing) return;
+        controlClosing = true;
+        softWallpaper.animate().alpha(0f).setDuration(SURFACE_EXIT_MS).setInterpolator(SURFACE_EXIT).start();
+        controlDim.animate().cancel();
+        controlDim.animate().alpha(0f).setDuration(SURFACE_EXIT_MS).setInterpolator(SURFACE_EXIT).start();
+        controlPanel.animate().cancel();
+        controlPanel.animate().alpha(0f).scaleX(0.96f).scaleY(0.96f).translationY(-cc(16))
+                .setDuration(SURFACE_EXIT_MS).setInterpolator(SURFACE_EXIT).withLayer().withEndAction(() -> {
+                    removeControlCenter();
+                    if (action != null) action.run();
+                }).start();
+    }
+
+    private void removeControlCenter() {
         if (controlOverlay == null) return;
+        controlDim.animate().cancel();
+        controlPanel.animate().cancel();
         rootFrame.removeView(controlOverlay);
         controlOverlay = null;
-        controlBackdrop = null;
-        controlRefraction = null;
-        controlRefractionPixels = null;
+        controlPanel = null;
+        controlDim = null;
+        controlClosing = false;
+        softWallpaper.animate().cancel();
+        softWallpaper.setAlpha(0f);
         controlButton.setVisibility(View.VISIBLE);
         wifiStatus = null;
-        panelClock = null;
         appearanceControl = null;
         View previous = findViewById(panelReturnFocusId);
         if (previous != null) previous.requestFocus();
@@ -1293,9 +1195,6 @@ public class MainActivity extends Activity {
 
     private void updateClock() {
         Calendar now = Calendar.getInstance();
-        if (panelClock != null) panelClock.setText(new SimpleDateFormat(
-                android.text.format.DateFormat.is24HourFormat(this) ? "H:mm" : "h:mm a",
-                Locale.getDefault()).format(now.getTime()));
         int h = now.get(Calendar.HOUR_OF_DAY);
         greeting.setText(h < 5 ? "GOOD NIGHT" : h < 12 ? "GOOD MORNING" : h < 17 ? "GOOD AFTERNOON" : "GOOD EVENING");
         boolean is24 = android.text.format.DateFormat.is24HourFormat(this);
@@ -1324,57 +1223,205 @@ public class MainActivity extends Activity {
 
     // ---------------------------------------------------------------- grid readability
 
-    private void updateGridShade(boolean browsingGrid) {
-        // Only a neutral scrim; app selection never colors the wallpaper.
-        gridShade.animate().alpha(browsingGrid ? 1f : 0f).setDuration(200).start();
+    private void updateGridShade(boolean showGrid) {
+        if (browsingGrid == showGrid) return;
+        browsingGrid = showGrid;
+        float alpha = showGrid ? 1f : 0f;
+        gridShade.animate().alpha(alpha).setDuration(GRID_BACKDROP_DURATION_MS).start();
+        gridWallpaper.animate().alpha(alpha).setDuration(GRID_BACKDROP_DURATION_MS).start();
     }
 
     // ---------------------------------------------------------------- wallpaper
 
-    private ImageView wallpaperLayer() {
-        ImageView v = new ImageView(this);
-        v.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        return v;
+    private void showWallpaperSettings() {
+        if (wallpaperSettings != null) return;
+        Source[] sources = Source.values();
+        String[] labels = new String[sources.length];
+        for (int i = 0; i < sources.length; i++) labels[i] = sources[i].label;
+
+        LinearLayout title = new LinearLayout(this);
+        title.setOrientation(LinearLayout.VERTICAL);
+        title.setPadding(dp(24), dp(20), dp(24), dp(8));
+        TextView heading = text(20, "sans-serif-medium", Color.WHITE);
+        heading.setText("Wallpaper");
+        title.addView(heading);
+        if (wallpaperCredit != null) {
+            TextView credit = text(11, "sans-serif", 0xCCFFFFFF);
+            credit.setText(wallpaperCredit);
+            String sourcePage = wallpaperCreditLink;
+            if (sourcePage != null) {
+                credit.setPaintFlags(credit.getPaintFlags() | android.graphics.Paint.UNDERLINE_TEXT_FLAG);
+                credit.setOnClickListener(v -> {
+                    if (launch(new Intent(Intent.ACTION_VIEW, Uri.parse(sourcePage)))) closeWallpaperSettings();
+                    else Toast.makeText(this, "No browser is available", Toast.LENGTH_SHORT).show();
+                });
+                credit.setFocusable(true);
+            }
+            title.addView(credit, llp(-1, -2, 0, dp(7), 0, 0));
+        }
+
+        wallpaperSettings = new AlertDialog.Builder(this).setCustomTitle(title)
+                .setSingleChoiceItems(labels, wallpaperSource.ordinal(), (dialog, choice) -> {
+                    Source selected = sources[choice];
+                    if (selected != wallpaperSource) onlineWallIndex = -1;
+                    wallpaperSource = selected;
+                    getPreferences(MODE_PRIVATE).edit().putString("wallpaper_source", selected.name()).apply();
+                    dialog.dismiss();
+                    loadWallpaper(true);
+                })
+                .setNeutralButton("Screensaver settings", (dialog, button) -> openScreensaverSettings())
+                .setNegativeButton("Close", null).create();
+        wallpaperSettings.setOnDismissListener(dialog -> wallpaperSettings = null);
+        wallpaperSettings.show();
+        wallpaperSettings.getListView().requestFocus();
+        wallpaperSettings.getListView().setSelection(wallpaperSource.ordinal());
     }
 
-    /** Decode the next photo off the main thread, then crossfade it in over the current one. */
-    private void nextWallpaper() {
+    private void closeWallpaperSettings() {
+        if (wallpaperSettings != null) wallpaperSettings.dismiss();
+    }
+
+    private void openScreensaverSettings() {
+        Intent ambient = new Intent("dreamx.two.panel.SETTINGS").setPackage("com.google.android.apps.tv.dreamx");
+        if (ambient.resolveActivity(getPackageManager()) != null) launchSettingsWithBackdrop(ambient);
+        else openControlSettings(Settings.ACTION_DREAM_SETTINGS);
+    }
+
+    private final class WallpaperLayers extends FrameLayout {
+        private ImageView back = addPhoto();
+        private ImageView front = addPhoto();
+
+        WallpaperLayers() { super(MainActivity.this); }
+
+        private ImageView addPhoto() {
+            ImageView photo = new ImageView(MainActivity.this);
+            photo.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            addView(photo, new FrameLayout.LayoutParams(-1, -1));
+            return photo;
+        }
+
+        void crossfade(Bitmap bitmap, long duration) {
+            front.animate().cancel();
+            ImageView old = front;
+            front = back;
+            back = old;
+            old.setAlpha(1f);
+            front.bringToFront();
+            front.setImageBitmap(bitmap);
+            front.setAlpha(0f);
+            front.animate().alpha(1f).setDuration(duration)
+                    .withEndAction(() -> old.setImageDrawable(null)).start();
+        }
+
+        @Override public boolean hasOverlappingRendering() {
+            // The two images only overlap during an infrequent wallpaper rotation.
+            return back.getDrawable() != null;
+        }
+    }
+
+    private void nextWallpaper() { loadWallpaper(false); }
+
+    /** Prepare the next wallpaper off the UI thread and ignore results from superseded requests. */
+    private void loadWallpaper(boolean userSelected) {
         handler.removeCallbacks(rotateWallpaper);
         if (wallpapers.length == 0) return;
-        if (wallIndex < 0) wallIndex = getPreferences(MODE_PRIVATE).getInt("wallpaper", -1);
-        wallIndex = (wallIndex + 1) % wallpapers.length;
-        getPreferences(MODE_PRIVATE).edit().putInt("wallpaper", wallIndex).apply();
+        if (wallpaperTask != null) wallpaperTask.cancel(true);
+        int request = ++wallpaperRequest;
+        Source source = wallpaperSource;
+        int bundledIndex = Math.floorMod(wallIndex + 1, wallpapers.length);
+        int onlineIndex = ++onlineWallIndex;
         wallChangedAt = SystemClock.elapsedRealtime();
-        String name = "wallpapers/" + wallpapers[wallIndex];
-        new Thread(() -> {
-            Bitmap bm = null;
-            try (java.io.InputStream in = getAssets().open(name)) {
-                BitmapFactory.Options o = new BitmapFactory.Options();
-                o.inPreferredConfig = Bitmap.Config.RGB_565;
-                bm = BitmapFactory.decodeStream(in, null, o);
-            } catch (java.io.IOException ignored) { }
-            Bitmap result = bm;
-            runOnUiThread(() -> showWallpaper(result));
-        }).start();
-        scheduleWallpaper(WALLPAPER_INTERVAL_MS);
+        wallpaperTask = wallpaperWorker.submit(() -> {
+            WallpaperSources.Photo downloaded = null;
+            if (source != Source.BUILT_IN) {
+                try {
+                    downloaded = wallpaperSources.loadOnline(source, onlineIndex);
+                } catch (IOException | JSONException ignored) { }
+            }
+            if (Thread.currentThread().isInterrupted()) return;
+            boolean bundled = downloaded == null;
+            Bitmap photo = bundled ? loadBundledWallpaper(bundledIndex) : downloaded.bitmap;
+            if (photo == null) return;
+            String credit = bundled ? "Built-in · Wikimedia Commons" : downloaded.credit;
+            String creditLink = bundled ? null : downloaded.sourcePage;
+            Source randomProvider = bundled ? null : downloaded.randomProvider;
+            Bitmap soft = downsample(photo, 4);
+            Bitmap blurred = blurWallpaper(photo);
+            runOnUiThread(() -> {
+                if (request != wallpaperRequest || isDestroyed()) return;
+                if (bundled) {
+                    wallIndex = bundledIndex;
+                    getPreferences(MODE_PRIVATE).edit().putInt("wallpaper", wallIndex).apply();
+                    if (source != Source.BUILT_IN && userSelected) {
+                        Toast.makeText(this, source.label + " unavailable. Showing a built-in wallpaper.",
+                                Toast.LENGTH_LONG).show();
+                    }
+                }
+                wallpaperCredit = randomProvider == null ? credit : randomProvider.label + "\n" + credit;
+                wallpaperCreditLink = creditLink;
+                wallpaperAttribution.setText(creditLink == null ? null : credit);
+                wallpaperAttribution.setVisibility(creditLink == null ? View.GONE : View.VISIBLE);
+                showWallpaper(photo, soft, blurred);
+            });
+        });
+        scheduleWallpaper(wallpaperInterval());
     }
 
-    private void showWallpaper(Bitmap bm) {
-        if (bm == null || isDestroyed()) return;
-        // Swap roles: the old front becomes the back, the new photo fades in on top.
-        ImageView old = wallFront;
-        wallFront = wallBack;
-        wallBack = old;
-        ViewGroup root = (ViewGroup) wallFront.getParent();
-        root.removeView(wallFront);
-        root.addView(wallFront, 1, new FrameLayout.LayoutParams(-1, -1));
-        wallFront.setImageBitmap(bm);
-        wallFront.setAlpha(0f);
-        wallFront.animate().alpha(1f).setDuration(firstWallpaper ? 600 : 2000).withEndAction(() -> {
-            wallBack.setImageDrawable(null); // release the previous photo
-            refreshFrostedWallpaper();
-        }).start();
+    private long wallpaperInterval() {
+        return wallpaperSource == Source.RANDOM ? RANDOM_WALLPAPER_INTERVAL_MS : WALLPAPER_INTERVAL_MS;
+    }
+
+    private Bitmap loadBundledWallpaper(int index) {
+        try (InputStream input = getAssets().open("wallpapers/" + wallpapers[index])) {
+            BitmapFactory.Options options = new BitmapFactory.Options();
+            options.inPreferredConfig = Bitmap.Config.RGB_565;
+            return BitmapFactory.decodeStream(input, null, options);
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private void showWallpaper(Bitmap photo, Bitmap soft, Bitmap blurred) {
+        if (isDestroyed()) return;
+        long duration = firstWallpaper ? 600 : 2000;
+        sharpWallpaper.crossfade(photo, duration);
+        softWallpaper.crossfade(soft, duration);
+        gridWallpaper.crossfade(blurred, duration);
         firstWallpaper = false;
+    }
+
+    private static Bitmap downsample(Bitmap source, int divisor) {
+        return Bitmap.createScaledBitmap(source, Math.max(1, source.getWidth() / divisor),
+                Math.max(1, source.getHeight() / divisor), true);
+    }
+
+    private static Bitmap blurWallpaper(Bitmap source) {
+        Bitmap small = downsample(source, 12);
+        int width = small.getWidth(), height = small.getHeight();
+        int[] pixels = new int[width * height], horizontal = new int[pixels.length];
+        small.getPixels(pixels, 0, width, 0, 0, width, height);
+        blurAxis(pixels, horizontal, width, height, true);
+        blurAxis(horizontal, pixels, width, height, false);
+        return Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888);
+    }
+
+    private static void blurAxis(int[] input, int[] output, int width, int height, boolean horizontal) {
+        int radius = 5;
+        int samples = radius * 2 + 1;
+        for (int y = 0; y < height; y++) {
+            for (int x = 0; x < width; x++) {
+                int red = 0, green = 0, blue = 0;
+                for (int offset = -radius; offset <= radius; offset++) {
+                    int sx = horizontal ? Math.max(0, Math.min(width - 1, x + offset)) : x;
+                    int sy = horizontal ? y : Math.max(0, Math.min(height - 1, y + offset));
+                    int color = input[sy * width + sx];
+                    red += Color.red(color);
+                    green += Color.green(color);
+                    blue += Color.blue(color);
+                }
+                output[y * width + x] = Color.rgb(red / samples, green / samples, blue / samples);
+            }
+        }
     }
 
     private boolean firstWallpaper = true;
@@ -1424,13 +1471,10 @@ public class MainActivity extends Activity {
         header.animate().alpha(1f).translationY(0).setDuration(500).setStartDelay(80).start();
         title.setAlpha(0f);
         title.animate().alpha(1f).setDuration(500).setStartDelay(200).start();
-        for (int i = 0; i < dockRow.getChildCount(); i++) {
-            View t = dockRow.getChildAt(i);
-            t.setAlpha(0f);
-            t.setTranslationY(dp(24));
-            t.animate().alpha(1f).translationY(0).setInterpolator(new DecelerateInterpolator(2f))
-                    .setDuration(450).setStartDelay(160 + i * 60L).start();
-        }
+        dockRow.setAlpha(0f);
+        dockRow.setTranslationY(dp(14));
+        dockRow.animate().alpha(1f).translationY(0f).setInterpolator(SURFACE_ENTER)
+                .setDuration(SURFACE_ENTER_MS).setStartDelay(120).start();
     }
 
     // ---------------------------------------------------------------- helpers

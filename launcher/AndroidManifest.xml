@@ -6,6 +6,7 @@
 
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.BLUETOOTH" />
     <!-- Wi-Fi SSID access requires location permission; optional and not granted by the installer. -->
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
@@ -14,6 +15,10 @@
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
 
     <queries>
+        <package android:name="com.google.android.apps.tv.dreamx" />
+        <intent>
+            <action android:name="android.settings.DREAM_SETTINGS" />
+        </intent>
         <!-- Native receivers may expose settings without an app-grid entry. -->
         <intent>
             <action android:name="com.realtek.media.airplay2.LAUNCH_SETTINGS" />

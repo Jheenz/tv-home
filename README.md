@@ -55,7 +55,7 @@ Install the optional Python ADB client with `./setup.sh --no-launcher` if needed
 | Path | What it is |
 |---|---|
 | [PROMPT.md](PROMPT.md) | The prompt for Claude Code / any coding agent |
-| [launcher/](launcher/) | The home screen. About 4.7 MB including wallpapers; plain Android, no network, optional screen-lock-only standby accessibility service |
+| [launcher/](launcher/) | The home screen. About 4.7 MB including wallpapers, with optional online collections and a screen-lock-only standby accessibility service |
 | [launcher/res/values/config.xml](launcher/res/values/config.xml) | Dock apps, hidden apps, Live TV app, grid columns |
 | [tools/tv.py](tools/tv.py) | Pure-Python ADB client: shell, batch, screenshots, chunked APK push |
 | [tools/find-tv.sh](tools/find-tv.sh) | Finds Android TVs on your Wi-Fi |
@@ -66,7 +66,7 @@ Install the optional Python ADB client with `./setup.sh --no-launcher` if needed
 ## The launcher
 
 - Clock, greeting and date top-left. An icon-only **Control Center** button opens compact
-  frosted-glass tiles for Standby, Wi-Fi, Bluetooth, Inputs and Settings, plus Assistant,
+  frosted-glass tiles for Standby, Wi-Fi, Bluetooth, Inputs and Settings, plus Wallpaper,
   AirPlay, launcher light/dark appearance and display settings. D-pad Up reaches it.
   Standby uses the optional Home standby accessibility service, which requests no
   screen content or events. AirPlay opens an available receiver app; it does not add
@@ -82,6 +82,10 @@ Install the optional Python ADB client with `./setup.sh --no-launcher` if needed
   Favorites persist across restarts and updates. Press Down for the All Apps grid.
 - 12 nature photos crossfade every 10 minutes, with a scrim so text stays readable. Swap them in
   `launcher/assets/wallpapers/` (1920×1080 JPEGs, credits in `launcher/WALLPAPER-CREDITS.md`).
+  The Wallpaper shortcut also offers Bing Highlights, Windows Spotlight, Google TV Ambient Mode
+  photos, NASA Earth Observatory, Wikimedia Commons, Hubble, and the TV's screensaver settings.
+  Random shuffles the online collections every 30 minutes while Home is active. Online photos are
+  fetched into memory.
 - Deterministic D-pad focus, remembers the last tile, picks up newly installed apps on return.
 
 Organize the dock on the TV by holding OK on an app. `config.xml` supplies first-run defaults;
