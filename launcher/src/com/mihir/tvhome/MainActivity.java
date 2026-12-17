@@ -19,6 +19,7 @@ import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.StateListDrawable;
+import android.hardware.display.DisplayManager;
 import android.net.ConnectivityManager;
 import android.net.NetworkInfo;
 import android.net.Uri;
@@ -26,9 +27,11 @@ import android.net.wifi.WifiManager;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.TypedValue;
+import android.view.Display;
 import android.view.Gravity;
 import android.view.InputDevice;
 import android.view.KeyEvent;
@@ -145,8 +148,28 @@ public class MainActivity extends Activity {
     private static final long RANDOM_WALLPAPER_INTERVAL_MS = 30 * 60 * 1000L;
     private TextView greeting, clock, ampm, date, title, appsLabel;
     private int lastFocusedId = View.NO_ID;
-    private boolean firstShow = true;
+    private boolean entrancePending = true;
+    private boolean resumed;
+    private final Runnable startEntrance = this::playEntranceIfVisible;
     private int packageSeq;
+
+    private final BroadcastReceiver wakeEvents = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            if (Intent.ACTION_SCREEN_OFF.equals(intent.getAction())) prepareEntranceAfterStandby();
+            else if (Intent.ACTION_SCREEN_ON.equals(intent.getAction())) scheduleEntranceIfVisible();
+        }
+    };
+
+    private final DisplayManager.DisplayListener displayEvents = new DisplayManager.DisplayListener() {
+        @Override public void onDisplayAdded(int displayId) { }
+        @Override public void onDisplayRemoved(int displayId) { }
+        @Override public void onDisplayChanged(int displayId) {
+            Display display = rootFrame.getDisplay();
+            if (display == null || display.getDisplayId() != displayId) return;
+            if (display.getState() == Display.STATE_ON) scheduleEntranceIfVisible();
+            else prepareEntranceAfterStandby();
+        }
+    };
 
     private final BroadcastReceiver tick = new BroadcastReceiver() {
         @Override public void onReceive(Context c, Intent i) { updateClock(); updateWifi(); }
@@ -182,6 +205,7 @@ public class MainActivity extends Activity {
                         | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
         setContentView(buildUi());
         buildApps();
+        prepareEntrance();
 
         IntentFilter pf = new IntentFilter();
         pf.addAction(Intent.ACTION_PACKAGE_ADDED);
@@ -189,11 +213,17 @@ public class MainActivity extends Activity {
         pf.addAction(Intent.ACTION_PACKAGE_CHANGED);
         pf.addDataScheme("package");
         registerReceiver(packages, pf);
+
+        IntentFilter wake = new IntentFilter(Intent.ACTION_SCREEN_OFF);
+        wake.addAction(Intent.ACTION_SCREEN_ON);
+        registerReceiver(wakeEvents, wake);
+        getSystemService(DisplayManager.class).registerDisplayListener(displayEvents, handler);
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        resumed = true;
         IntentFilter tf = new IntentFilter(Intent.ACTION_TIME_TICK);
         tf.addAction(Intent.ACTION_TIME_CHANGED);
         tf.addAction(Intent.ACTION_TIMEZONE_CHANGED);
@@ -206,7 +236,7 @@ public class MainActivity extends Activity {
         if (last != null) last.requestFocus();
         // Catch installs/removals that happened while another app was in front.
         if (getPackageManager().getChangedPackages(packageSeq) != null) buildApps();
-        if (firstShow) { firstShow = false; playEntrance(); }
+        scheduleEntranceIfVisible();
         // New photo on return if the current one has been up for the full interval.
         long remaining = wallpaperInterval() - (SystemClock.elapsedRealtime() - wallChangedAt);
         if (wallChangedAt == 0 || remaining <= 0) nextWallpaper();
@@ -215,7 +245,9 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        resumed = false;
         super.onPause();
+        handler.removeCallbacks(startEntrance);
         handler.removeCallbacks(rotateWallpaper);
         cancelActivation();
         closeAppMenu();
@@ -230,7 +262,16 @@ public class MainActivity extends Activity {
         cancelActivation();
         wallpaperWorker.shutdownNow();
         unregisterReceiver(packages);
+        unregisterReceiver(wakeEvents);
+        getSystemService(DisplayManager.class).unregisterDisplayListener(displayEvents);
         super.onDestroy();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) scheduleEntranceIfVisible();
+        else handler.removeCallbacks(startEntrance);
     }
 
     @Override
@@ -1464,15 +1505,53 @@ public class MainActivity extends Activity {
 
     // ---------------------------------------------------------------- entrance
 
-    private void playEntrance() {
+    private boolean canPlayEntrance() {
+        if (!entrancePending || !resumed || !hasWindowFocus()) return false;
+        Display display = rootFrame.getDisplay();
+        PowerManager power = getSystemService(PowerManager.class);
+        return display != null && display.getState() == Display.STATE_ON
+                && power != null && power.isInteractive();
+    }
+
+    private void scheduleEntranceIfVisible() {
+        if (canPlayEntrance() && !handler.hasCallbacks(startEntrance)) {
+            // Let the panel settle before the header and dock start to move.
+            handler.postDelayed(startEntrance, 160);
+        }
+    }
+
+    private void prepareEntranceAfterStandby() {
+        handler.removeCallbacks(startEntrance);
+        if (entrancePending) return;
+        entrancePending = true;
+        prepareEntrance();
+    }
+
+    private void playEntranceIfVisible() {
+        if (!canPlayEntrance()) return;
+        entrancePending = false;
+        playEntrance();
+    }
+
+    private void prepareEntrance() {
         View header = hero.getChildAt(0);
+        header.animate().cancel();
         header.setAlpha(0f);
         header.setTranslationY(-dp(12));
-        header.animate().alpha(1f).translationY(0).setDuration(500).setStartDelay(80).start();
-        title.setAlpha(0f);
-        title.animate().alpha(1f).setDuration(500).setStartDelay(200).start();
+        if (!browsingGrid) {
+            title.animate().cancel();
+            title.setAlpha(0f);
+        }
+        dockRow.animate().cancel();
         dockRow.setAlpha(0f);
         dockRow.setTranslationY(dp(14));
+    }
+
+    private void playEntrance() {
+        prepareEntrance();
+        View header = hero.getChildAt(0);
+        header.animate().alpha(1f).translationY(0).setDuration(500).setStartDelay(80).start();
+        if (!browsingGrid) title.animate().alpha(1f).setDuration(500).setStartDelay(200).start();
         dockRow.animate().alpha(1f).translationY(0f).setInterpolator(SURFACE_ENTER)
                 .setDuration(SURFACE_ENTER_MS).setStartDelay(120).start();
     }
